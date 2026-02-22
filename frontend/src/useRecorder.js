@@ -1,0 +1,212 @@
+/**
+ * useRecorder: MediaRecorder chunking without gaps.
+ *
+ * Important: We use a single MediaRecorder with start(timeslice). The browser
+ * will fire ondataavailable every timeslice ms with that interval of audio.
+ * When user clicks Stop we must call requestData() first to flush the final
+ * partial chunk, then stop(). Otherwise the last few seconds can be lost.
+ *
+ * Chunk interval is applied only at start(); changing it mid-recording would
+ * require stopping and restarting, so we only use the value when Start is clicked.
+ */
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import * as api from './api';
+import * as uploadQueue from './uploadQueue';
+
+const MIME = 'audio/webm;codecs=opus';
+
+export function useRecorder() {
+  const [sessionId, setSessionId] = useState(null);
+  const [isRecording, setIsRecording] = useState(false);
+  const [chunks, setChunks] = useState([]);
+  const [pendingKeys, setPendingKeys] = useState(new Set()); // 'sessionId:index' for UI
+  const [error, setError] = useState(null);
+
+  const streamRef = useRef(null);
+  const recorderRef = useRef(null);
+  const chunkIndexRef = useRef(0);
+  const chunkIntervalMsRef = useRef(3 * 60 * 1000); // default 3 min
+  const refreshChunksRef = useRef(() => {});
+
+  const processQueue = useCallback(async () => {
+    const pending = await uploadQueue.getAllPending();
+    for (const entry of pending) {
+      const blob = new Blob([entry.buffer], { type: entry.mimeType || MIME });
+      const file = new File([blob], `chunk-${entry.chunkIndex}.webm`, {
+        type: blob.type,
+      });
+      try {
+        await api.uploadChunk(entry.sessionId, {
+          chunkIndex: entry.chunkIndex,
+          startTs: entry.startTs,
+          endTs: entry.endTs,
+          durationSec: entry.durationSec,
+          mimeType: entry.mimeType || MIME,
+          file,
+        });
+        await uploadQueue.remove(entry.sessionId, entry.chunkIndex);
+        setPendingKeys((prev) => {
+          const next = new Set(prev);
+          next.delete(uploadQueue.idempotencyKey(entry.sessionId, entry.chunkIndex));
+          return next;
+        });
+        // Refresh list so this chunk appears (no repeated poll elsewhere)
+        refreshChunksRef.current();
+      } catch (err) {
+        const retryCount = (entry.retryCount || 0) + 1;
+        if (retryCount <= uploadQueue.MAX_RETRIES) {
+          await uploadQueue.updateRetry(entry.sessionId, entry.chunkIndex, retryCount);
+          const delay = uploadQueue.backoffMs(retryCount);
+          setTimeout(processQueue, delay);
+        }
+        break; // one at a time with backoff
+      }
+    }
+  }, []);
+
+  // Single upload worker: process queue when new items or on interval
+  useEffect(() => {
+    let cancelled = false;
+    const run = async () => {
+      while (!cancelled) {
+        await processQueue();
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+    };
+    run();
+    return () => { cancelled = true; };
+  }, [processQueue]);
+
+  // On mount: resume uploading any persisted pending chunks
+  useEffect(() => {
+    uploadQueue.getAllPending().then((entries) => {
+      const keys = new Set(entries.map((e) => uploadQueue.idempotencyKey(e.sessionId, e.chunkIndex)));
+      setPendingKeys(keys);
+    });
+  }, []);
+
+  const startRecording = useCallback(
+    async (chunkIntervalMinutes = 3) => {
+      setError(null);
+      const intervalSec = Math.max(30, Math.min(3600, chunkIntervalMinutes * 60));
+      const intervalMs = intervalSec * 1000;
+      chunkIntervalMsRef.current = intervalMs;
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        streamRef.current = stream;
+
+        const session = await api.createSession(intervalSec);
+        const sid = session.session_id;
+        setSessionId(sid);
+        chunkIndexRef.current = 0;
+        setChunks([]);
+
+        const recorder = new MediaRecorder(stream, {
+          mimeType: MIME,
+          audioBitsPerSecond: 128000,
+        });
+
+        recorder.ondataavailable = async (e) => {
+          if (!e.data || e.data.size === 0) return;
+          const idx = chunkIndexRef.current++;
+          const startTs = new Date(Date.now() - e.data.size / (128000 / 8)).toISOString();
+          const endTs = new Date().toISOString();
+          const durationSec = e.data.size / (128000 / 8);
+
+          try {
+            const file = new File([e.data], `chunk-${idx}.webm`, { type: e.data.type });
+            await api.uploadChunk(sid, {
+              chunkIndex: idx,
+              startTs,
+              endTs,
+              durationSec,
+              mimeType: e.data.type || MIME,
+              file,
+            });
+            setChunks((prev) => [
+              ...prev,
+              {
+                chunk_index: idx,
+                start_ts: startTs,
+                end_ts: endTs,
+                duration_sec: durationSec,
+                uploaded_at: new Date().toISOString(),
+                file_path: `storage/${sid}/${idx}.webm`,
+              },
+            ]);
+          } catch (err) {
+            await uploadQueue.enqueue(sid, idx, startTs, endTs, durationSec, e.data.type || MIME, e.data);
+            setPendingKeys((prev) => new Set(prev).add(uploadQueue.idempotencyKey(sid, idx)));
+          }
+        };
+
+        recorder.onstop = () => {
+          stream.getTracks().forEach((t) => t.stop());
+          streamRef.current = null;
+          recorderRef.current = null;
+          setIsRecording(false);
+        };
+
+        recorder.start(chunkIntervalMsRef.current);
+        recorderRef.current = recorder;
+        setIsRecording(true);
+      } catch (err) {
+        setError(err.message || 'Failed to start recording');
+        if (streamRef.current) {
+          streamRef.current.getTracks().forEach((t) => t.stop());
+          streamRef.current = null;
+        }
+      }
+    },
+    []
+  );
+
+  const stopRecording = useCallback(async () => {
+    const recorder = recorderRef.current;
+    if (!recorder || recorder.state !== 'recording') return;
+
+    // Critical: requestData() flushes the final partial chunk so we don't lose audio.
+    recorder.requestData();
+    recorder.stop();
+
+    if (sessionId) {
+      try {
+        await api.stopSession(sessionId);
+      } catch (_) {}
+    }
+  }, [sessionId]);
+
+  // Page Visibility API: keep recording when tab is hidden (no pause)
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.hidden && recorderRef.current?.state === 'recording') {
+        // Optional: some browsers may throttle; we do nothing special, recording continues.
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, []);
+
+  const refreshChunks = useCallback(async () => {
+    if (!sessionId) return;
+    try {
+      const list = await api.listChunks(sessionId);
+      setChunks(list);
+    } catch (_) {}
+  }, [sessionId]);
+
+  refreshChunksRef.current = refreshChunks;
+
+  return {
+    sessionId,
+    isRecording,
+    chunks,
+    pendingKeys,
+    error,
+    startRecording,
+    stopRecording,
+    refreshChunks,
+  };
+}
