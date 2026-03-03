@@ -16,6 +16,32 @@ import * as uploadQueue from './uploadQueue';
 
 const MIME = 'audio/webm;codecs=opus';
 
+/**
+ * Get microphone stream. Tries default first; if that fails (e.g. default is
+ * headset and unplugged), tries each available audio input so built-in mic works.
+ */
+async function getMicrophoneStream() {
+  try {
+    return await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (_) {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const audioInputs = devices.filter((d) => d.kind === 'audioinput' && d.deviceId);
+    for (const device of audioInputs) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: { deviceId: { exact: device.deviceId } },
+        });
+        return stream;
+      } catch (_) {
+        continue;
+      }
+    }
+    throw new Error(
+      'Could not access microphone. Plug in a mic or set built-in microphone as default in system sound settings, then try again.'
+    );
+  }
+}
+
 export function useRecorder() {
   const [sessionId, setSessionId] = useState(null);
   const [isRecording, setIsRecording] = useState(false);
@@ -94,7 +120,7 @@ export function useRecorder() {
       chunkIntervalMsRef.current = intervalMs;
 
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const stream = await getMicrophoneStream();
         streamRef.current = stream;
 
         const session = await api.createSession(intervalSec);
