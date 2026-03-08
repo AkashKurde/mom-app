@@ -42,6 +42,50 @@ async function getMicrophoneStream() {
   }
 }
 
+/**
+ * Get tab/window audio stream via getDisplayMedia. User picks a tab (e.g. Webex);
+ * we capture that tab's audio (meeting mix). Returns { audioStream, displayStream };
+ * caller must stop displayStream.getTracks() when done to release the share.
+ */
+async function getTabAudioStream() {
+  const displayStream = await navigator.mediaDevices.getDisplayMedia({
+    video: true,
+    audio: true,
+  });
+  const audioTracks = displayStream.getAudioTracks();
+  if (!audioTracks.length) {
+    displayStream.getTracks().forEach((t) => t.stop());
+    throw new Error(
+      'No tab audio. When sharing, check "Share tab audio" (or equivalent) so meeting sound is captured.'
+    );
+  }
+  return { audioStream: new MediaStream(audioTracks), displayStream };
+}
+
+/**
+ * Mix meeting tab audio + user microphone into one stream so both are recorded.
+ * Uses Web Audio API. Caller must close audioContext and stop all streams when done.
+ */
+async function getTabAndMicMixedStream() {
+  const { audioStream: tabAudioStream, displayStream } = await getTabAudioStream();
+  const micStream = await getMicrophoneStream();
+
+  const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+  const tabSource = ctx.createMediaStreamSource(tabAudioStream);
+  const micSource = ctx.createMediaStreamSource(micStream);
+  const destination = ctx.createMediaStreamDestination();
+
+  tabSource.connect(destination);
+  micSource.connect(destination);
+
+  return {
+    mixedStream: destination.stream,
+    audioContext: ctx,
+    displayStream,
+    micStream,
+  };
+}
+
 export function useRecorder() {
   const [sessionId, setSessionId] = useState(null);
   const [isRecording, setIsRecording] = useState(false);
@@ -50,6 +94,9 @@ export function useRecorder() {
   const [error, setError] = useState(null);
 
   const streamRef = useRef(null);
+  const displayStreamRef = useRef(null);
+  const audioContextRef = useRef(null);
+  const micStreamRef = useRef(null);
   const recorderRef = useRef(null);
   const chunkIndexRef = useRef(0);
   const chunkIntervalMsRef = useRef(3 * 60 * 1000); // default 3 min
@@ -113,14 +160,28 @@ export function useRecorder() {
   }, []);
 
   const startRecording = useCallback(
-    async (chunkIntervalMinutes = 3) => {
+    async (chunkIntervalMinutes = 3, source = 'microphone') => {
       setError(null);
       const intervalSec = Math.max(30, Math.min(3600, chunkIntervalMinutes * 60));
       const intervalMs = intervalSec * 1000;
       chunkIntervalMsRef.current = intervalMs;
 
       try {
-        const stream = await getMicrophoneStream();
+        let stream;
+        if (source === 'tab') {
+          const { audioStream, displayStream } = await getTabAudioStream();
+          stream = audioStream;
+          displayStreamRef.current = displayStream;
+        } else if (source === 'tab_mic') {
+          const { mixedStream, audioContext, displayStream, micStream } =
+            await getTabAndMicMixedStream();
+          stream = mixedStream;
+          displayStreamRef.current = displayStream;
+          audioContextRef.current = audioContext;
+          micStreamRef.current = micStream;
+        } else {
+          stream = await getMicrophoneStream();
+        }
         streamRef.current = stream;
 
         const session = await api.createSession(intervalSec);
@@ -170,6 +231,14 @@ export function useRecorder() {
 
         recorder.onstop = () => {
           stream.getTracks().forEach((t) => t.stop());
+          displayStreamRef.current?.getTracks().forEach((t) => t.stop());
+          displayStreamRef.current = null;
+          micStreamRef.current?.getTracks().forEach((t) => t.stop());
+          micStreamRef.current = null;
+          if (audioContextRef.current?.state !== 'closed') {
+            audioContextRef.current?.close();
+          }
+          audioContextRef.current = null;
           streamRef.current = null;
           recorderRef.current = null;
           setIsRecording(false);
@@ -180,10 +249,16 @@ export function useRecorder() {
         setIsRecording(true);
       } catch (err) {
         setError(err.message || 'Failed to start recording');
-        if (streamRef.current) {
-          streamRef.current.getTracks().forEach((t) => t.stop());
-          streamRef.current = null;
+        streamRef.current?.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
+        displayStreamRef.current?.getTracks().forEach((t) => t.stop());
+        displayStreamRef.current = null;
+        micStreamRef.current?.getTracks().forEach((t) => t.stop());
+        micStreamRef.current = null;
+        if (audioContextRef.current?.state !== 'closed') {
+          audioContextRef.current?.close();
         }
+        audioContextRef.current = null;
       }
     },
     []

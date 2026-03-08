@@ -151,4 +151,5 @@ Response: { "chunks": [ { "chunk_index": 0, "start_ts": "...", "end_ts": "...", 
 
 - **MediaRecorder timeslice**: Chunks are emitted every N ms without gaps when using a single `start(timeslice)`. Calling `requestData()` before `stop()` ensures the final partial chunk is delivered.
 - **Tab hidden**: Recording continues when the tab is in the background (Page Visibility API does not pause; we do not stop the recorder).
+- **Meeting / screen capture**: Use “Record from: Meeting tab” or **Meeting tab + my mic**. Tab-only captures others' audio; **Meeting tab + my mic** mixes tab audio and your microphone so the recording includes everyone including you. Check **Share tab audio** or **Share system audio** when sharing.
 - **Safari**: May use a different mime type (e.g. audio/mp4); backend accepts and stores any provided mime and extension.

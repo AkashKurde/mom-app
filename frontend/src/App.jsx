@@ -9,9 +9,16 @@ const CHUNK_OPTIONS = [
   { label: 'Custom', value: 'custom' },
 ];
 
+const SOURCE_OPTIONS = [
+  { label: 'Microphone', value: 'microphone' },
+  { label: 'Meeting tab only (others’ audio)', value: 'tab' },
+  { label: 'Meeting tab + my mic (others + you)', value: 'tab_mic' },
+];
+
 export default function App() {
   const [chunkMinutes, setChunkMinutes] = useState(3);
   const [customMinutes, setCustomMinutes] = useState(10);
+  const [source, setSource] = useState('microphone');
 
   const {
     sessionId,
@@ -28,9 +35,9 @@ export default function App() {
     const minutes = chunkMinutes === 'custom' ? customMinutes : chunkMinutes;
     const num = Number(minutes);
     if (Number.isFinite(num) && num >= 0.5 && num <= 60) {
-      startRecording(num);
+      startRecording(num, source);
     } else {
-      startRecording(3);
+      startRecording(3, source);
     }
   };
 
@@ -40,7 +47,7 @@ export default function App() {
         Audio Chunk Recorder
       </h1>
       <p style={{ color: 'var(--text-muted)', marginBottom: 24 }}>
-        Record audio in configurable chunks. Chunks upload automatically; queued if offline.
+        Record from microphone or share a meeting tab to capture all meeting audio. Chunks upload automatically.
       </p>
 
       <div
@@ -52,6 +59,25 @@ export default function App() {
           marginBottom: 16,
         }}
       >
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span style={{ color: 'var(--text-muted)' }}>Record from:</span>
+          <select
+            value={source}
+            onChange={(e) => setSource(e.target.value)}
+            disabled={isRecording}
+          >
+            {SOURCE_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        {(source === 'tab' || source === 'tab_mic') && (
+          <span style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+            Tab: check &quot;Share tab audio&quot;. Entire screen: check &quot;Share system audio&quot;. {source === 'tab_mic' && 'Your mic is mixed in automatically.'}
+          </span>
+        )}
         <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <span style={{ color: 'var(--text-muted)' }}>Chunk interval:</span>
           <select
